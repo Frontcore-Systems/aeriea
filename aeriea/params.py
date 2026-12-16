@@ -12,13 +12,23 @@ ACTUATORS = (
     "thrust_1", "thrust_2", "thrust_3", "thrust_4",
 )
 
-# What each flag of the rotor aerodynamics turns on
+# What each flag of the rotor aerodynamics turns on (golden-traced base set)
 AERO_FLAGS = dict(
     aero_flap="the rotor drag and the blade flapping of RotorPy on every rotor",
     aero_wake="the wake of every rotor as particles, which the rotors of the other drones of its world feel",
     aero_vrs="the vortex ring state model of Johnson, which changes the thrust of a rotor in descent",
     aero_ground="the ground effect of Cheeseman and Bennett with the forward flight form of Leishman",
 )
+
+# Extended high-fidelity propulsion and aerodynamic flags (opt-in, literature-backed)
+EXTRA_AERO_FLAGS = dict(
+    aero_battery="dynamic 1-RC Thevenin LiPo voltage sag and SoC discharge (4S 1550 mAh default)",
+    aero_body_drag="anisotropic quadratic fuselage drag and center-of-pressure pitching moment (NeuroBEM)",
+    aero_advance="high-speed oblique-inflow advance-ratio thrust loss (Gill and D'Andrea)",
+    aero_motor_asym="asymmetric BLDC motor spin-up and spin-down lag (Faessler et al.)",
+)
+
+ALL_AERO_FLAGS = {**AERO_FLAGS, **EXTRA_AERO_FLAGS}
 
 # Air density in kg/m³
 AIR_DENSITY = 1.225
@@ -47,6 +57,50 @@ ROTOR_AERO = dict(
     vrs_fluctuation=0.1,
     # Factor on the thrust the ground adds
     ground_gain=1.0,
+    # Ohmic internal resistance R0 of the LiPo pack in ohms (4S 1550 mAh default)
+    battery_r0=0.018,
+    # Multiplier on fuselage quadratic drag and center-of-pressure torque
+    body_drag=1.0,
+    # Multiplier on oblique-inflow advance-ratio thrust change
+    advance_gain=1.0,
+    # Spin-down time constant tau_down in s for asymmetric motor lag
+    motor_tau_down=0.045,
+)
+
+# 1-RC Thevenin LiPo battery model for 4S 1550 mAh pack (Sanchez Roncero et al., KTH)
+BATTERY = dict(
+    cells=4,
+    capacity_ah=1.55,
+    v_nom_cell=3.8,
+    v_full_cell=4.2,
+    v_empty_cell=3.3,
+    r0=0.018,
+    r1=0.012,
+    c1=75.0,
+    i_idle=1.5,
+    i_max=120.0,
+    esc_efficiency=0.72,
+    scale_clamp=(0.65, 1.12),
+)
+
+# Anisotropic quadratic fuselage drag Cd*A (m^2) and CoP offset above CoM (m) (Bauersfeld et al., RSS 2021)
+BODY_DRAG = dict(
+    cd_area=(0.018, 0.022, 0.045),
+    cop_offset=(0.0, 0.0, 0.018),
+)
+
+# Oblique-inflow advance-ratio thrust model parameters (Gill and D'Andrea, CCTA 2017 / Drones 2019)
+ADVANCE_RATIO = dict(
+    k_mu=0.60,
+    k_axial=1.15,
+    k_axial_sq=1.80,
+    thrust_clamp=(0.55, 1.08),
+)
+
+# Asymmetric BLDC motor spin-up and spin-down time constants in s (Faessler et al., RA-L 2017)
+MOTOR_ASYM = dict(
+    tau_up=0.020,
+    tau_down=0.045,
 )
 
 # Wake of a rotor as particles with its sources in docs/physics.md

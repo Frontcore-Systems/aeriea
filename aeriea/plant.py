@@ -11,7 +11,7 @@ class Plant:
     """Steps the quadcopters on the device from their motor commands."""
 
     def __init__(self, model, model_wp, data, rotors, layout, timestep, motors=None, flap=False, wake=False,
-                 vrs=False, ground=False):
+                 vrs=False, ground=False, battery=False, body_drag=False, advance=False, motor_asym=False):
         """
         Args:
             model (mujoco.MjModel): Model whose first drone gives the places of the rotor hubs.
@@ -25,6 +25,10 @@ class Plant:
             wake (bool): Whether the rotors feel the wakes of the other drones of their world.
             vrs (bool): Whether the vortex ring state model changes the thrust in descent.
             ground (bool): Whether the ground effect changes the thrust near the floor.
+            battery (bool): Whether the 1-RC Thevenin LiPo voltage sag model is on.
+            body_drag (bool): Whether anisotropic quadratic fuselage drag and CoP torque are on.
+            advance (bool): Whether oblique-inflow advance-ratio thrust loss is on.
+            motor_asym (bool): Whether asymmetric motor spin-up/spin-down lag is on.
         """
         device = data.qvel.device
         self.model_wp, self.data = model_wp, data
@@ -42,10 +46,14 @@ class Plant:
                     rotors.k_thrust],
             outputs=[data.ctrl], device=device, record_cmd=True,
         )
-        aero = dict(flap=flap, wake=wake, vrs=vrs, ground=ground)
+        aero = dict(
+            flap=flap, wake=wake, vrs=vrs, ground=ground,
+            battery=battery, body_drag=body_drag, advance=advance, motor_asym=motor_asym,
+        )
         self.aero = None
         if any(aero.values()):
             self.aero = RotorAero(model, model_wp, data, rotors, layout, rows, self.running, timestep, **aero)
+        self.battery = self.aero.battery if self.aero is not None else None
 
     def set_running(self, mask):
         """

@@ -47,6 +47,7 @@ class PlantStepper:
             self.rotors = Rotors(self.model, wp.device_to_torch(self.device))
             self.plant = Plant(self.model, self.model_wp, self.data, self.rotors, self.layout, timestep, **aero)
         self.motors, self.running, self.aero = self.plant.motors, self.plant.running, self.plant.aero
+        self.battery = self.plant.battery
         # One physics step recorded as a CUDA graph or None to launch kernel by kernel
         self.graph = None
         if graph and self.device.is_cuda:

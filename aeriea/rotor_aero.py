@@ -5,18 +5,25 @@ import mujoco
 import numpy as np
 import warp as wp
 
+from .battery import BatteryModel
 from .ground_rays import GroundRays
-from .params import (AIR_DENSITY, GROUND, ROOT_BODY, ROTOR_AERO, ROTOR_RADIUS, ROTOR_SITES, VRS, VRS_GRID,
-                     VRS_MODEL, WAKE)
+from .params import (ADVANCE_RATIO, AIR_DENSITY, BODY_DRAG, GROUND, MOTOR_ASYM, ROOT_BODY, ROTOR_AERO, ROTOR_RADIUS,
+                     ROTOR_SITES, VRS, VRS_GRID, VRS_MODEL, WAKE)
 from .rotor_wake import RotorWake
 from .vrs_inflow import inflow_table
 
-# Columns of the coefficient table with their randomizer factor and the flag that draws it
+# Columns of the base coefficient table (golden-traced 8 columns)
 COEFFICIENTS = (
     ("drag", "rotor_drag_scale", "flap"), ("inflow", "rotor_inflow_scale", "flap"),
     ("flap", "rotor_flap_scale", "flap"), ("thrust_decay", "thrust_decay_scale", "wake"),
     ("wake_turbulence", "wake_turbulence_scale", "wake"), ("vrs_inflow", "vrs_inflow_scale", "vrs"),
     ("vrs_fluctuation", "vrs_fluctuation_scale", "vrs"), ("ground_gain", "ground_gain_scale", "ground"),
+)
+
+# Columns of the extended physics coefficient table (kept separate to preserve golden-trace RNG draws)
+EXTRA_COEFFICIENTS = (
+    ("battery_r0", "battery_r0_scale", "battery"), ("body_drag", "body_drag_scale", "body_drag"),
+    ("advance_gain", "advance_gain_scale", "advance"), ("motor_tau_down", "motor_tau_down_scale", "motor_asym"),
 )
 
 
@@ -55,7 +62,7 @@ def count_step(tick: wp.array(dtype=wp.int32)):
 def rotor_drag_flap(qpos: wp.array2d(dtype=float), qvel: wp.array2d(dtype=float), wind: wp.array(dtype=wp.vec3),
                     local_wind: wp.array2d(dtype=wp.vec3), coefficients: wp.array2d(dtype=float),
                     hubs: wp.array(dtype=wp.vec3), drones: int, nq: int, nv: int, dofs: wp.vec4i, spin: wp.vec4,
-                    wake: int, vrs: int, qfrc: wp.array2d(dtype=float)):
+                    wake: int, vrs: int, advance: int, qfrc: wp.array2d(dtype=float)):
     """
     Write the rotor drag and the blade flapping moment of every drone onto its free joint.
 
@@ -97,6 +104,8 @@ def rotor_drag_flap(qpos: wp.array2d(dtype=float), qvel: wp.array2d(dtype=float)
             along = calm[2]
         if vrs == 1 and along < 0.0:
             along = 0.0
+        if advance == 1 and along > 0.0:
+            along = 0.0
         drag = -eta * wp.vec3(coefficients[i, 0] * air[0], coefficients[i, 0] * air[1], coefficients[i, 1] * along)
         force += drag
         moment += wp.cross(hubs[m], drag) - coefficients[i, 2] * eta * wp.cross(air, up)
@@ -107,15 +116,101 @@ def rotor_drag_flap(qpos: wp.array2d(dtype=float), qvel: wp.array2d(dtype=float)
 
 
 @wp.kernel
+def body_drag_wrench(
+    qpos: wp.array2d(dtype=float),
+    qvel: wp.array2d(dtype=float),
+    wind: wp.array(dtype=wp.vec3),
+    coefficients: wp.array2d(dtype=float),
+    drones: int,
+    nq: int,
+    nv: int,
+    rho: float,
+    cd_area: wp.vec3,
+    cop_offset: wp.vec3,
+    overwrite: int,
+    qfrc: wp.array2d(dtype=float),
+):
+    """Apply anisotropic quadratic fuselage drag and CoP pitching moment (NeuroBEM, Bauersfeld et al. RSS 2021)."""
+    i = wp.tid()
+    world = i / drones
+    drone = i - world * drones
+    first, start = drone * nv, drone * nq
+    attitude = wp.normalize(wp.quat(qpos[world, start + 4], qpos[world, start + 5], qpos[world, start + 6],
+                                    qpos[world, start + 3]))
+    v_world = wp.vec3(qvel[world, first], qvel[world, first + 1], qvel[world, first + 2]) - wind[world]
+    air_b = wp.quat_rotate_inv(attitude, v_world)
+    gain = -0.5 * rho * coefficients[i, 1]
+    force_b = wp.vec3(
+        gain * cd_area[0] * wp.abs(air_b[0]) * air_b[0],
+        gain * cd_area[1] * wp.abs(air_b[1]) * air_b[1],
+        gain * cd_area[2] * wp.abs(air_b[2]) * air_b[2],
+    )
+    moment_b = wp.cross(cop_offset, force_b)
+    force_w = wp.quat_rotate(attitude, force_b)
+    if overwrite == 1:
+        for axis in range(3):
+            qfrc[world, first + axis] = force_w[axis]
+            qfrc[world, first + 3 + axis] = moment_b[axis]
+    else:
+        for axis in range(3):
+            qfrc[world, first + axis] = qfrc[world, first + axis] + force_w[axis]
+            qfrc[world, first + 3 + axis] = qfrc[world, first + 3 + axis] + moment_b[axis]
+
+
+@wp.kernel
+def motor_asym_torque(
+    qvel: wp.array2d(dtype=float),
+    ctrl: wp.array2d(dtype=float),
+    gainprm: wp.array3d(dtype=float),
+    biasprm: wp.array3d(dtype=float),
+    coefficients: wp.array2d(dtype=float),
+    running: wp.array(dtype=wp.int32),
+    drones: int,
+    nv: int,
+    nu: int,
+    dofs: wp.vec4i,
+    spin: wp.vec4,
+    tau_nom: float,
+    tau_up: float,
+    qfrc: wp.array2d(dtype=float),
+):
+    """Apply extra hinge torque for piecewise asymmetric spin-up/spin-down lag (Faessler et al., RA-L 2017)."""
+    i = wp.tid()
+    world = i / drones
+    drone = i - world * drones
+    first = drone * nv
+    if running[i] == 0:
+        for m in range(4):
+            qfrc[world, first + dofs[m]] = 0.0
+        return
+    g_row = wp.min(world, gainprm.shape[0] - 1)
+    b_row = wp.min(world, biasprm.shape[0] - 1)
+    tau_down = wp.max(coefficients[i, 3], 1.0e-4)
+    alpha_up = tau_nom / tau_up
+    alpha_down = tau_nom / tau_down
+    base = drone * nu
+    for m in range(4):
+        omega = wp.max(spin[m] * qvel[world, first + dofs[m]], 0.0)
+        omega_cmd = ctrl[world, base + m]
+        kp = gainprm[g_row, base + m, 0]
+        kv = wp.max(-biasprm[b_row, base + m, 2], 0.0)
+        act_force = kp * omega_cmd - kv * omega
+        alpha = alpha_up if act_force >= 0.0 else alpha_down
+        qfrc[world, first + dofs[m]] = spin[m] * (alpha - 1.0) * act_force
+
+
+@wp.kernel
 def rotor_thrust(qpos: wp.array2d(dtype=float), qvel: wp.array2d(dtype=float), wind: wp.array(dtype=wp.vec3),
                  local_wind: wp.array2d(dtype=wp.vec3), coefficients: wp.array2d(dtype=float),
-                 running: wp.array(dtype=wp.int32), tick: wp.array(dtype=wp.int32), hubs: wp.array(dtype=wp.vec3),
+                 extra_coefficients: wp.array2d(dtype=float), running: wp.array(dtype=wp.int32),
+                 tick: wp.array(dtype=wp.int32), hubs: wp.array(dtype=wp.vec3),
                  baseline: wp.array2d(dtype=float), added: wp.array2d(dtype=float),
                  distance: wp.array2d(dtype=float), drones: int, nq: int, nv: int, nu: int, dofs: wp.vec4i,
                  spin: wp.vec4, k_thrust: float, hover_gain: float, radius: float, dt: float, wake: int, vrs: int,
-                 ground: int, wake_low: float, wake_high: float, grid: wp.vec4, inflow_gain: float, kappa: float,
-                 peak: float, vrs_low: float, vrs_high: float, noise_rate: float, coefficient: float, reach: float,
-                 fade: float, lowest: float, cap: float, noise: wp.array2d(dtype=float),
+                 ground: int, use_advance: int, wake_low: float, wake_high: float, grid: wp.vec4, inflow_gain: float,
+                 kappa: float, peak: float, vrs_low: float, vrs_high: float, noise_rate: float, coefficient: float,
+                 reach: float, fade: float, lowest: float, cap: float, adv_k_mu: float, adv_k_axial: float,
+                 adv_k_axial_sq: float, adv_low: float, adv_high: float, noise: wp.array2d(dtype=float),
                  ctrl: wp.array2d(dtype=float)):
     """
     Write the thrust of every running rotor with the wake and descent and ground factors.
@@ -211,6 +306,12 @@ def rotor_thrust(qpos: wp.array2d(dtype=float), qvel: wp.array2d(dtype=float), w
                     ratio = 1.0 / wp.max(1.0 - image * image, 1.0 / cap)
                     near = wp.min((reach - height) / fade, 1.0)
                     factor *= 1.0 + coefficients[i, 7] * (ratio - 1.0) * near
+            if use_advance == 1:
+                tip = omega * radius
+                mu = across / tip
+                lam = wp.max(air[2], 0.0) / tip
+                delta = adv_k_mu * mu * mu - adv_k_axial * lam - adv_k_axial_sq * lam * lam
+                factor *= wp.clamp(1.0 + extra_coefficients[i, 2] * delta, adv_low, adv_high)
         ctrl[world, drone * nu + 4 + m] = k_thrust * omega * omega * factor
 
 
@@ -218,7 +319,7 @@ class RotorAero:
     """Runs the terms of the rotor aerodynamics that are on as kernels before each physics step."""
 
     def __init__(self, model, model_wp, data, rotors, layout, rows, running, timestep, flap=False, wake=False,
-                 vrs=False, ground=False):
+                 vrs=False, ground=False, battery=False, body_drag=False, advance=False, motor_asym=False):
         """
         Args:
             model (mujoco.MjModel): Model whose first drone gives the places of the rotor hubs.
@@ -233,14 +334,25 @@ class RotorAero:
             wake (bool): Whether the rotors feel the wakes of the other drones of their world.
             vrs (bool): Whether the vortex ring state model changes the thrust in descent.
             ground (bool): Whether the ground effect changes the thrust near the floor.
+            battery (bool): Whether the 1-RC Thevenin LiPo battery sag model is on.
+            body_drag (bool): Whether anisotropic quadratic fuselage drag and CoP moment are on.
+            advance (bool): Whether oblique-inflow advance-ratio thrust loss is on.
+            motor_asym (bool): Whether asymmetric spin-up/spin-down motor lag is on.
         """
         device = data.qvel.device
-        self.flags = dict(flap=bool(flap), wake=bool(wake), vrs=bool(vrs), ground=bool(ground))
+        self.flags = dict(
+            flap=bool(flap), wake=bool(wake), vrs=bool(vrs), ground=bool(ground),
+            battery=bool(battery), body_drag=bool(body_drag), advance=bool(advance), motor_asym=bool(motor_asym),
+        )
         # Nominal coefficients that the randomizer factors multiply
         self.nominal = tuple(ROTOR_AERO[name] for name, _, _ in COEFFICIENTS)
         self.coefficients = wp.array(np.tile(np.asarray(self.nominal, dtype=np.float32), (rows, 1)), dtype=float,
                                      device=device)
         self._table = wp.to_torch(self.coefficients)
+        self.extra_nominal = tuple(ROTOR_AERO[name] for name, _, _ in EXTRA_COEFFICIENTS)
+        self.extra_coefficients = wp.array(np.tile(np.asarray(self.extra_nominal, dtype=np.float32), (rows, 1)),
+                                           dtype=float, device=device)
+        self._extra_table = wp.to_torch(self.extra_coefficients)
         # Wind the wakes of other drones add at each rotor in m/s
         self.local_wind = wp.zeros((rows, 4), dtype=wp.vec3, device=device)
         self.hubs = wp.array(self.hub_places(model), dtype=wp.vec3, device=device)
@@ -255,8 +367,12 @@ class RotorAero:
             self.wake = RotorWake(model_wp, data, rotors, layout, rows, running, self.tick, self.hubs,
                                   self.local_wind, hover_gain, timestep)
         self.rays = GroundRays(model_wp, data, layout, rows, self.hubs) if ground else None
+        self.battery = (
+            BatteryModel(model, data, rotors, layout, rows, running, self.extra_coefficients, 0, timestep)
+            if battery else None
+        )
         self._launches = []
-        if wake or vrs or ground:
+        if wake or vrs or ground or advance:
             base, more = inflow_table() if vrs else (np.zeros((2, 2), np.float32), np.zeros((2, 2), np.float32))
             (x_low, x_high, x_count), (z_low, z_high, z_count) = VRS_GRID["in_plane"], VRS_GRID["axial"]
             grid = wp.vec4(x_low, (x_count - 1) / (x_high - x_low), z_low, (z_count - 1) / (z_high - z_low))
@@ -268,21 +384,48 @@ class RotorAero:
             distance = self.rays.distance if ground else wp.full((1, 4), -1.0, dtype=float, device=device)
             self._launches.append(wp.launch(
                 rotor_thrust, dim=rows,
-                inputs=[data.qpos, data.qvel, model_wp.opt.wind, self.local_wind, self.coefficients, running,
-                        self.tick, self.hubs, self.baseline, self.added, distance, layout.drones, layout.nq,
-                        layout.nv, layout.nu, dofs, spin, rotors.k_thrust, hover_gain, ROTOR_RADIUS,
-                        float(timestep), int(self.wake is not None), int(vrs), int(ground), *WAKE["thrust_clamp"], grid,
+                inputs=[data.qpos, data.qvel, model_wp.opt.wind, self.local_wind, self.coefficients,
+                        self.extra_coefficients, running, self.tick, self.hubs, self.baseline, self.added,
+                        distance, layout.drones, layout.nq, layout.nv, layout.nu, dofs, spin, rotors.k_thrust,
+                        hover_gain, ROTOR_RADIUS, float(timestep), int(self.wake is not None), int(vrs), int(ground),
+                        int(advance), *WAKE["thrust_clamp"], grid,
                         2.0 / math.sqrt(2.0 * AIR_DENSITY * area * rotors.k_thrust), VRS["kappa"], peak,
                         *VRS["thrust_clamp"], VRS["noise_rate"],
                         2.0 * rotors.k_thrust / (AIR_DENSITY * math.pi * ROTOR_RADIUS**4), GROUND["reach"],
-                        GROUND["fade"], GROUND["lowest"], GROUND["cap"]],
+                        GROUND["fade"], GROUND["lowest"], GROUND["cap"], ADVANCE_RATIO["k_mu"],
+                        ADVANCE_RATIO["k_axial"], ADVANCE_RATIO["k_axial_sq"], *ADVANCE_RATIO["thrust_clamp"]],
                 outputs=[self.noise, data.ctrl], device=device, record_cmd=True,
             ))
         if flap:
             self._launches.append(wp.launch(
                 rotor_drag_flap, dim=rows,
                 inputs=[data.qpos, data.qvel, model_wp.opt.wind, self.local_wind, self.coefficients, self.hubs,
-                        layout.drones, layout.nq, layout.nv, dofs, spin, int(self.wake is not None), int(vrs)],
+                        layout.drones, layout.nq, layout.nv, dofs, spin, int(self.wake is not None), int(vrs),
+                        int(advance)],
+                outputs=[data.qfrc_applied], device=device, record_cmd=True,
+            ))
+        if body_drag:
+            self._launches.append(wp.launch(
+                body_drag_wrench, dim=rows,
+                inputs=[data.qpos, data.qvel, model_wp.opt.wind, self.extra_coefficients, layout.drones, layout.nq,
+                        layout.nv, AIR_DENSITY, wp.vec3(*BODY_DRAG["cd_area"]), wp.vec3(*BODY_DRAG["cop_offset"]),
+                        int(not flap)],
+                outputs=[data.qfrc_applied], device=device, record_cmd=True,
+            ))
+        if motor_asym:
+            tau_nom = float(model.numeric("rotor_tau").data[0])
+            tau_up = float(MOTOR_ASYM["tau_up"])
+            if tau_nom <= 0.0 or tau_up <= 0.0:
+                raise ValueError(f"motor time constants must be positive, got tau_nom={tau_nom}, tau_up={tau_up}")
+            # Zero-copy 3D float views of batched or broadcast actuator gain/bias parameters
+            self._gainprm_t = wp.to_torch(model_wp.actuator_gainprm)
+            self._biasprm_t = wp.to_torch(model_wp.actuator_biasprm)
+            self._gainprm_wp = wp.from_torch(self._gainprm_t)
+            self._biasprm_wp = wp.from_torch(self._biasprm_t)
+            self._launches.append(wp.launch(
+                motor_asym_torque, dim=rows,
+                inputs=[data.qvel, data.ctrl, self._gainprm_wp, self._biasprm_wp, self.extra_coefficients, running,
+                        layout.drones, layout.nv, layout.nu, dofs, spin, tau_nom, tau_up],
                 outputs=[data.qfrc_applied], device=device, record_cmd=True,
             ))
         self._launches.append(wp.launch(count_step, dim=1, inputs=[self.tick], device=device, record_cmd=True))
@@ -295,7 +438,7 @@ class RotorAero:
         Returns:
             names (list): Names of the factors drawn for every drone every episode.
         """
-        return [scale for _, scale, flag in COEFFICIENTS if self.flags[flag]]
+        return [scale for _, scale, flag in COEFFICIENTS + EXTRA_COEFFICIENTS if self.flags[flag]]
 
     @staticmethod
     def hub_places(model):
@@ -330,16 +473,21 @@ class RotorAero:
         for column, (_, scale, flag) in enumerate(COEFFICIENTS):
             if self.flags[flag]:
                 self._table[:, column].copy_(self.nominal[column] * values[scale][:, 0])
+        for column, (_, scale, flag) in enumerate(EXTRA_COEFFICIENTS):
+            if self.flags[flag]:
+                self._extra_table[:, column].copy_(self.extra_nominal[column] * values[scale][:, 0])
 
     def restart(self, world_mask):
         """
-        Forget what the worlds that start anew left in the air.
+        Forget what the worlds that start anew left in the air and reset their battery state.
 
         Args:
             world_mask (torch.Tensor): Whether each world starts anew.
         """
         if self.wake is not None:
             self.wake.restart(world_mask)
+        if self.battery is not None:
+            self.battery.restart(world_mask)
 
     def launch(self):
         """Launch the kernels of one physics step."""
@@ -347,5 +495,8 @@ class RotorAero:
             self.wake.launch()
         if self.rays is not None:
             self.rays.launch()
+        if self.battery is not None:
+            # Run battery before motor_asym so asymmetric lag tracks the voltage-sagged speed command
+            self.battery.launch()
         for launch in self._launches:
             launch.launch()
