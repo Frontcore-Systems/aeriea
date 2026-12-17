@@ -190,9 +190,8 @@ class BatteryModel:
         Args:
             world_mask (torch.Tensor): Boolean mask of shape (worlds,) indicating resetting worlds.
         """
+        # Branchless masked update so restart() is safe inside TorchCapture CUDA graph recording
         mask = world_mask.to(device=self._soc_t.device, dtype=torch.bool).repeat_interleave(self.drones)
-        if not mask.any():
-            return
         soc0 = self._soc_init_t
         # Piecewise-linear OCV matching lipo_ocv_cell
         ocv = torch.where(
